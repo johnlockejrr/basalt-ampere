@@ -1408,18 +1408,28 @@ void run(const Product& p, void* stream) {
         std::exit(1);
     }
 #if BASALT_CUDA_CC < 89
-    if (p.w_mxfp4) {
-        if (p.swiglu) {
-            basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
-            std::exit(1);
-        }
-        if (p.colmajor_w4 || p.down_sectors) {
-            basalt::log::error("basalt", "prefill mxfp8: this MXFP4 layout has no pre-sm_89 software fallback");
-            std::exit(1);
-        }
+    if (p.w_mxfp4 && p.swiglu) {
+        basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
+        std::exit(1);
+    }
+    if (p.w_mxfp4 && (p.colmajor_w4 || p.down_sectors)) {
+        basalt::log::error("basalt", "prefill mxfp8: this MXFP4 layout has no pre-sm_89 software fallback");
+        std::exit(1);
+    }
+    // The 128x128 generic kernel spills its accumulators on sm_86. The same 64x64
+    // Ampere fallback used for MXFP4 also handles plain MXFP8 products: E4M3 codes
+    // and their block scales are widened exactly before the FP16 tensor-core MMA.
+    // Dense Mistral 5 prompt products use this path; SwiGLU remains on the generic
+    // kernel because gemm_kernel86 has no fused SwiGLU epilogue.
+    if (!p.swiglu) {
         const dim3 grid86((unsigned) (p.w_rows / kR86), (unsigned) (p.blocks * 2));
-        if (p.ids) gemm_kernel86<true, true><<<grid86, kThreads, kSmem86, s>>>(a);
-        else       gemm_kernel86<false, true><<<grid86, kThreads, kSmem86, s>>>(a);
+        if (p.w_mxfp4) {
+            if (p.ids) gemm_kernel86<true, true><<<grid86, kThreads, kSmem86, s>>>(a);
+            else       gemm_kernel86<false, true><<<grid86, kThreads, kSmem86, s>>>(a);
+        } else {
+            if (p.ids) gemm_kernel86<true, false><<<grid86, kThreads, kSmem86, s>>>(a);
+            else       gemm_kernel86<false, false><<<grid86, kThreads, kSmem86, s>>>(a);
+        }
         ck("run");
         return;
     }
