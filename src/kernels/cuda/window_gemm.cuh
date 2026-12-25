@@ -133,9 +133,19 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#else
+    const float a0 = __uint_as_float((a & 0xffffu) << 16);
+    const float a1 = __uint_as_float(a & 0xffff0000u);
+    const float b0 = __uint_as_float((b & 0xffffu) << 16);
+    const float b1 = __uint_as_float(b & 0xffff0000u);
+    unsigned d;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(a1 * b1), "f"(a0 * b0));
+    return d;
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;

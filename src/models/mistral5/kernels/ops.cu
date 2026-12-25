@@ -567,6 +567,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
+#if BASALT_CUDA_CC >= 90
 constexpr int kScanStages = 8;
 constexpr int kScanRec = 16;    // a row's decay, betas and inner products
 constexpr int kScanRowsWarp = 4;
@@ -712,6 +713,7 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
     for (int c = 0; c < 4; ++c)
         *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) = make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // A warp per (row, head): kGdpV values, 2 a lane.
 template <bool MX>
@@ -961,6 +963,11 @@ void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows,
 void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
     if (rows <= 0) return;
+#if BASALT_CUDA_CC < 90
+    // Ampere uses the sequential recurrent kernel: same state transition and output,
+    // without Hopper's TMA/mbarrier staging.
+    gdp_scan(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
+#else
     const cudaStream_t st = (cudaStream_t) stream;
     // Share each staged query, key and record across twice as many values when two blocks per head fill the device.
     int dev = 0, sms = 0;
@@ -984,6 +991,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
     if (wide) go.template operator()<8>();
     else go.template operator()<4>();
     check("gdp_scan_prompt");
+#endif
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,

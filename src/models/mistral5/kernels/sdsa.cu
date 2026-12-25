@@ -3,6 +3,7 @@
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
 #include "sdsa_sampled.cuh"
@@ -157,12 +158,26 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 }
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
+#else
+    // Ampere has no FP8 tensor-core instruction. E4M3 is exactly representable in BF16;
+    // split the k32 tile into two ordinary BF16 MMA operations.
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+        uint32_t af[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) af[i] = bk::e4m3x2_bf16x2(a[i] >> (kh * 16));
+        const uint32_t bf0 = bk::e4m3x2_bf16x2(b0 >> (kh * 16));
+        const uint32_t bf1 = bk::e4m3x2_bf16x2(b1 >> (kh * 16));
+        mma_bf16(c, af, bf0, bf1);
+    }
+#endif
 }
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------

@@ -87,6 +87,20 @@ compile takes up to about 1 GB); give the number, as in `cmake --build build -j 
 
 The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
 
+## Linux x64 Ampere builds
+
+Ampere builds are source builds. Use `86` (`sm_86`) for an RTX 3090. The fork supports the Qwen4-35B-A3B NVFP4,
+Muse Glimmer 1.5 NVFP4 and Mistral 5 Nano MXFP4 model paths on sm_86. The full model and multi-GPU notes are in the
+[Ampere support guide](ampere.md). The sm_80 target is accepted by CMake but has not been validated.
+
+```sh
+cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DBASALT_MODELS="qwen4exp;museglimmer;mistral5" \
+  -DBUILD_TESTING=ON
+cmake --build build-ampere --target basalt -j 4
+```
+
 ## Optional host optimizations
 
 These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.
@@ -142,6 +156,8 @@ an existing pack. Both Qwen3.6-27B and Qwen3.8-27B still use `qwen35` in the def
 | ERNIE-5.5-Flash | `ernie55` |
 | Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
+| Mistral 5 Nano | `mistral5` |
+| Muse Glimmer 1.5 | `museglimmer` |
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only

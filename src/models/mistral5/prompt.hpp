@@ -44,6 +44,7 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 2, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    void* q8_lat = nullptr; // Q8_1 scratch for the Ampere MXFP4 expert product
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
@@ -168,6 +169,7 @@ private:
     int plan_rows_ = 0;
     // Conversion scratch before the routed output, before the mixer update and beside the scan output.
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
+    void* expert_q8_lat_ = nullptr;
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;

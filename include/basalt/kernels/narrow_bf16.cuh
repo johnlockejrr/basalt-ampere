@@ -9,8 +9,11 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/kernels/e4m3.cuh"
+
 #if defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000)
 #define BASALT_CVT_BF16X2_NARROW 1
 #else
 #define BASALT_CVT_BF16X2_NARROW 0
@@ -34,16 +37,37 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
+/// one E4M3FN byte as exact bf16 bits (software fallback for sm_80/sm_86 without hardware FP8 cvt)
+__device__ __forceinline__ unsigned e4m3_to_bf16_sw(unsigned c) {
+    const unsigned s = (c & 0x80u) << 8;
+    const unsigned a = c & 0x7fu;
+    if (a == 0u) return s;
+    if (a == 0x7fu) return s | 0x7fc0u;
+    const unsigned e = a >> 3;
+    const unsigned m = a & 7u;
+    if (e == 0u) {
+        const unsigned p = 31u - __clz(m);
+        const unsigned nm = (m << (3u - p)) & 7u;
+        return s | ((118u + p) << 7) | (nm << 4);
+    }
+    return s | ((e + 120u) << 7) | (m << 4);
+}
+
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#else
+    return e4m3_to_bf16_sw(x & 0xffu) | (e4m3_to_bf16_sw((x >> 8) & 0xffu) << 16);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +81,19 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#else
+    auto nibble_bf16 = [](unsigned c) -> unsigned {
+        const unsigned m = c & 7u;
+        const unsigned hi = m == 0u ? 0u : (m < 4u ? 0x3F00u : 0x4000u);
+        const unsigned lo = m >= 2u ? ((m & 3u) << 6) : 0u;
+        return ((c & 8u) << 12) | hi | lo;
+    };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned b = (w >> (8 * i)) & 0xffu;
+        h[i] = nibble_bf16(b & 0xfu) | (nibble_bf16(b >> 4) << 16);
+    }
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
@@ -68,6 +105,23 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
     return h;
 #else
     return e4m3x2_bf16x2_via_f16(x);
+#endif
+}
+
+/// two bf16x2 words multiplied elementwise, rounding to nearest even
+__device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    unsigned d;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#else
+    const float fa0 = __uint_as_float((a & 0xffffu) << 16);
+    const float fa1 = __uint_as_float(a & 0xffff0000u);
+    const float fb0 = __uint_as_float((b & 0xffffu) << 16);
+    const float fb1 = __uint_as_float(b & 0xffff0000u);
+    unsigned d;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(fa1 * fb1), "f"(fa0 * fb0));
+    return d;
 #endif
 }
 
@@ -94,7 +148,42 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) h[i] = bf16x2_mul(t[i], sc);
+#endif
+}
+
+/// a group of 16 E2M1 codes (w.x then w.y, the low nibble first) times its one E4M3 scale byte, as eight bf16x2 (exact).
+/// Where the codes have no conversion instruction: the eight magnitudes times the scale are made once as two tables of
+/// bytes, and byte permutes pick four values at a time.  The bits are e2m1x8_bf16x2_scaled's.
+__device__ __forceinline__ void e2m1x16_bf16x2_scaled(uint2 w, unsigned scale, unsigned (&h)[8]) {
+#if BASALT_CVT_BF16X2_NARROW
+    const unsigned sc = e4m3x2_bf16x2(scale | (scale << 8));
+    e2m1x8_bf16x2_scaled(w.x, sc, *reinterpret_cast<unsigned(*)[4]>(h));
+    e2m1x8_bf16x2_scaled(w.y, sc, *reinterpret_cast<unsigned(*)[4]>(h + 4));
+#else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    unsigned f;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"((unsigned short) scale));
+    float s;
+    asm("{ .reg .f16 l, u; mov.b32 {l, u}, %1; cvt.f32.f16 %0, l; }" : "=f"(s) : "r"(f));
+#else
+    const float s = e4m3_f32(scale);
+#endif
+    // magnitudes 0, .5 | 1, 1.5 | 2, 3 | 4, 6 as bf16 pairs; a doubling is one exponent step (none of a zero scale)
+    const unsigned one = __float_as_uint(s) >> 16, step = s == 0.0f ? 0u : 0x00800080u;
+    const unsigned t23 = one | (__float_as_uint(s * 1.5f) & 0xffff0000u);
+    const unsigned t01 = (one - (step & 0xffffu)) << 16, t45 = t23 + step, t67 = t45 + step;
+    const unsigned lo0 = __byte_perm(t01, t23, 0x6420), lo1 = __byte_perm(t45, t67, 0x6420);
+    const unsigned hi0 = __byte_perm(t01, t23, 0x7531), hi1 = __byte_perm(t45, t67, 0x7531);
+    const unsigned v[4] = {w.x, w.x >> 16, w.y, w.y >> 16};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {   // four codes: their low bytes, their high bytes with the sign, then interleaved
+        const unsigned m = v[i] & 0x7777u;
+        const unsigned lo = __byte_perm(lo0, lo1, m);
+        const unsigned hi = __byte_perm(hi0, hi1, m) | __byte_perm(0u, 0x80808080u, (v[i] >> 1) & 0x4444u);
+        h[2 * i] = __byte_perm(lo, hi, 0x5140);
+        h[2 * i + 1] = __byte_perm(lo, hi, 0x7362);
+    }
 #endif
 }
 

@@ -1,12 +1,13 @@
 # Platforms
 
-Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Arm64 with an integrated Blackwell GPU (sm_121): Linux on the DGX
-Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is where the engine is tested and
-benchmarked. CI builds all four and runs the CPU tests on each. The GPU tests and the quality suite need a card.
+This fork's maintained target is Linux x64 with NVIDIA Ampere, primarily `sm_86` on RTX 3090. The supported model list and
+validation notes are in the [Ampere guide](ampere.md). The platform and release sections below describe the upstream Basalt
+project; they are not support claims for this fork.
 
-The main card is this build's Blackwell (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
-computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
-architecture is Blackwell-only.
+The main card must match the build's selected CUDA architecture. The x64 release builds target sm_120; the Arm64 builds target
+sm_121. A Linux x64 source build can target Ampere with `-DCMAKE_CUDA_ARCHITECTURES=86` (or `80` for sm_80). On a Blackwell
+build, `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON` additionally lets a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) serve as a
+Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)).
 
 | | Linux | Windows | Linux Arm64 | Windows Arm64 |
 | --- | --- | --- | --- | --- |

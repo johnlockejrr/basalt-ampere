@@ -333,8 +333,9 @@ void check_prefetch_wave(const mg::AttnPrompt& a, int rows, bool pipeline) {
     check(count > 0 && pipes == (pipeline ? 1 : 0), "prefetched prompt selects the expected launch");
 }
 
-void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
-                           const char* kind, Stage stage, int64_t stage_cells = 0, bool prefetched = false) {
+[[maybe_unused]] void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0,
+                                            int64_t rows, const char* kind, Stage stage, int64_t stage_cells = 0,
+                                            bool prefetched = false) {
     const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
     const bool raw = stage == Stage::HostRaw;
     const bool packed = raw || prefetched || stage == Stage::DevicePacked;
@@ -491,6 +492,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
 }
 
 // ---- --bench: one global layer's staged prompt attention, a chunk of 2,048 rows
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
 void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells = 0) {
     constexpr int rows = 2048;
     const int kIter = keys > 131072 ? 5 : 20;
@@ -536,6 +538,7 @@ void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells =
     for (void* t : {(void*) dq, (void*) dg, (void*) out, k, v, sk, sv, state})
         if (t) cudaFree(t);
 }
+#endif
 
 }  // namespace
 
@@ -552,6 +555,7 @@ int main(int argc, char** argv) {
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided", Stage::Expanded);
@@ -603,6 +607,9 @@ int main(int argc, char** argv) {
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
     if (argc > 1 && std::string(argv[1]) == "--bench")
         for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
+#else
+    std::puts("ok   skipped SM90 TMA staging and host-prefetch assertions on Ampere");
+#endif
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
     return fails ? 1 : 0;
 }

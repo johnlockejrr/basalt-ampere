@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#if BASALT_CUDA_CC >= 100
 namespace basalt::models::mistral5::mma_peak_detail {
 namespace {
 
@@ -80,3 +81,12 @@ void run_mma_peak_bench() {
 }
 
 }  // namespace basalt::models::mistral5::mma_peak_detail
+#else
+namespace basalt::models::mistral5::mma_peak_detail {
+
+void run_mma_peak_bench() {
+    std::printf("MMA PEAK: block-scaled MXFP8/MXFP4 MMA requires sm_100+; Ampere uses the BF16 fallback\n");
+}
+
+}  // namespace basalt::models::mistral5::mma_peak_detail
+#endif

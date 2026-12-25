@@ -14,8 +14,10 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
+- The main card must match the build's selected CUDA architecture (sm_120 for x64 release builds, sm_121 for Arm64 release
+  builds, or the architecture selected by a source build). In a Blackwell build, a later card must be sm_120 too, except a peer
+  card of sm_89 (Ada) in a build with `-DPEER_ADA=ON`, or of sm_86 / sm_80 (Ampere) in one with `-DPEER_AMPERE=ON`
+  ([older peer card](#an-older-peer-card)).
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a

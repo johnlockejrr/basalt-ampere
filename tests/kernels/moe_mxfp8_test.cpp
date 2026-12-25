@@ -716,14 +716,26 @@ int main(int argc, char** argv) {
         return 1;
     }
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
-    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !resident_down()) {
+    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }
+#if BASALT_CUDA_CC >= 89
+    if (!resident_down()) {
+        std::printf("FAIL MXFP4 resident down!\n");
+        return 1;
+    }
+#else
+    std::printf("moe_mxfp8 MXFP4 resident down: skipped (sector layout requires sm_89+)\n");
+#endif
+#if BASALT_CUDA_CC >= 89
     if (colmajor_section() != 0) {
         std::printf("FAIL MXFP4 column-major weights!\n");
         return 1;
     }
+#else
+    std::printf("moe_mxfp8 MXFP4 column-major weights: skipped (pre-sm_89 software product unavailable)\n");
+#endif
     // Weighted scatter-add (dst_tok + dst_weights) parity vs explicit scatter + host weighted sum.
     {
         const int R = 768, C = 4096, tokens = 128, n = 16, k = 5, pairs = tokens * k;
@@ -770,7 +782,11 @@ int main(int argc, char** argv) {
             for (int r = 0; r < R; ++r)
                 exp_sum[(size_t) htok[i] * R + r] += (double) href[(size_t) hdst[i] * R + r] * (double) hrw[hdst[i]];
         double worst_rm = 0.0, worst_cm = 0.0;
-        for (const bool cm : {false, true}) {
+        for (const bool cm : {false
+#if BASALT_CUDA_CC >= 89
+                              , true
+#endif
+                             }) {
             ck(cudaMemset(dsum, 0, (size_t) tokens * R * 4), "zero");
             mx::Product pa = pr;
             pa.base = cm ? dw_cm : dw;
@@ -786,15 +802,24 @@ int main(int argc, char** argv) {
                 worst = std::max(worst, std::abs((double) hsum[i] - exp_sum[i]) / std::max(1.0, std::abs(exp_sum[i])));
             (cm ? worst_cm : worst_rm) = worst;
         }
-        std::printf("moe_mxfp8 weighted scatter-add: row-major max_rel=%.3e, colmajor_w4 max_rel=%.3e\n", worst_rm,
-                    worst_cm);
+        std::printf("moe_mxfp8 weighted scatter-add: row-major max_rel=%.3e", worst_rm);
+#if BASALT_CUDA_CC >= 89
+        std::printf(", colmajor_w4 max_rel=%.3e", worst_cm);
+#endif
+        std::printf("\n");
         for (void* q : {(void*) dw, (void*) dw_cm, (void*) dx, (void*) drw, (void*) dref, (void*) dsum, da,
                         (void*) db, (void*) dtok, (void*) ddst, (void*) dblk})
             cudaFree(q);
-        if (worst_rm > 2e-6 || worst_cm > 2e-6) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
+        if (worst_rm > 2e-6
+#if BASALT_CUDA_CC >= 89
+            || worst_cm > 2e-6
+#endif
+        ) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
     }
     mxfp4_bench();
+#if BASALT_CUDA_CC >= 89
     colmajor_bench();
+#endif
     std::printf("moe_mxfp8_test: PASS\n");
     return 0;
 }

@@ -237,6 +237,12 @@ With ample RAM the main card holds copies only, made from RAM. Beside a peer, RA
 layer as the main card has copy slots and the free RAM at the start has room for, so every copy slot fills and the main card serves more
 lookups itself. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
 
+## Ampere
+
+Mistral 5 Nano runs on Ampere with the MXFP4 pack. The Ampere fork includes a two-card tensor-mode prompt path; its host-RAM
+placement currently needs care on 64 GiB systems. See the [Ampere support and build guide](../ampere.md) for tested
+configurations, limitations and prefill measurements.
+
 ## Flags
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).

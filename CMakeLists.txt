@@ -82,10 +82,9 @@ endif()
 # the CUDA language gives the .cu compile rules but not the imported targets, so the runtime is brought in explicitly
 # for the host-side programs that call it themselves
 find_package(CUDAToolkit REQUIRED)
-# Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
-# When PEER_ADA or PEER_AMPERE is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally
-# compile for sm_89 (Ada) or sm_86 / sm_80 (Ampere) so a non-Blackwell card can serve as the expert tier.
-# cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
+# The selected architecture is the main GPU target. PEER_ADA / PEER_AMPERE additionally compile the standard-CUDA
+# peer kernels for those older architectures when the main target is Blackwell.
+# cmake/target_arch.cmake checks one capability: 8.0, 8.6, 8.9, 12.0 or 12.1 (BASALT_CUDA_CC).
 message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
 # The CUDA runtime is linked statically everywhere (CUDA code takes it so by default, CMAKE_CUDA_RUNTIME_LIBRARY), so a
 # program never needs a cudart library at run time; only the driver's own library loads. cuBLAS is reached through

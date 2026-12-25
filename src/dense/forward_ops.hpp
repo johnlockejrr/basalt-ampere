@@ -274,6 +274,7 @@ static inline kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
     a.gamma = L.gamma;
     a.yq = b.x8;   // its q8_1 rows go unread
     a.y = b.y;
+    a.o = b.y;     // the SM86 split recurrence writes raw rows here before the norm reads them in place
     a.C = g.conv_channels();
     a.n_embd = H;
     a.h_k = g.gdn_k_heads;

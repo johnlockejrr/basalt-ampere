@@ -12,6 +12,8 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_mxfp4_i8.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -25,7 +27,9 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+namespace mmq = basalt::prefill::mmq;
 namespace mx = basalt::prefill::mxfp8;
+namespace mxfp4_i8 = basalt::prefill::mxfp4_i8;
 
 namespace {
 
@@ -35,6 +39,7 @@ constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+constexpr int64_t kExpertI8Rows = 8192;
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -180,6 +185,8 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     // Keep placement stable by budgeting the optional expert IDs even when the prompt omits them.
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+    const int64_t q8_pairs = std::min<int64_t>((int64_t) kExpertI8Rows * g.n_used, P);
+    sum += mmq::q8_bytes(q8_pairs, g.n_latent);
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
@@ -253,6 +260,9 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    const int64_t q8_pairs = std::min<int64_t>((int64_t) kExpertI8Rows * g.n_used, P);
+    expert_q8_lat_ = a(mmq::q8_bytes(q8_pairs, g.n_latent));
+    eb_.q8_lat = expert_q8_lat_;
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
@@ -843,7 +853,9 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    const int64_t pairs = (int64_t) rows * g.n_used;
+    return std::max({mx::act_bytes(pairs, g.n_ff_exp), mx::act_bytes(rows, g.n_ff),
+                     mmq::q8_bytes(pairs, g.n_ff_exp)});
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
@@ -852,6 +864,42 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      const float* rw) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+#if BASALT_CUDA_CC < 89
+    if (!down_sectors && b.q8_lat && b.xq_h) {
+        mxfp4_i8::quantize_mxfp8(xq_lat, lat_rows, LT, b.q8_lat, st);
+        mxfp4_i8::Product up;
+        up.w_ptrs = reinterpret_cast<const void* const*>(up_blobs);
+        up.xq = b.q8_lat;
+        up.src_ids = b.tok;
+        up.act_rows = lat_rows;
+        up.bounds = b.bounds;
+        up.n = NE;
+        up.total_rows = max_pairs;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.relu2_q8 = b.xq_h;
+        up.relu2_cap = g.clamp;
+        mxfp4_i8::run(up, st);
+
+        mxfp4_i8::Product dn;
+        dn.w_ptrs = reinterpret_cast<const void* const*>(dn_blobs);
+        dn.xq = b.xq_h;
+        dn.bounds = b.bounds;
+        dn.ids = b.dst;
+        dn.total_rows = max_pairs;
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.dst = out;
+        dn.ld_dst = LT;
+        dn.colmajor_w4 = colmajor_down;
+        if (rw) {
+            dn.dst_tok = b.tok;
+            dn.dst_weights = rw;
+        }
+        mxfp4_i8::run(dn, st);
+        return;
+    }
+#endif
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = up_blobs;
@@ -893,6 +941,48 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
+    if (m_.tier()->peers().empty() && expert_q8_lat_ && eb_.xq_h) {
+        const int F = g.n_ff_exp, k = g.n_used;
+        if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
+        for (int r = 0; r < rows; r += (int) kExpertI8Rows) {
+            const int n = (int) std::min<int64_t>(kExpertI8Rows, rows - r);
+            const int64_t pairs = (int64_t) n * k;
+            bk::moe_sort(ids + (size_t) r * k, n, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+            mmq::quantize(lat + (size_t) r * LT, eb_.tok, expert_q8_lat_, kTypeMxfp4, LT, LT, pairs, st);
+            mxfp4_i8::Product up;
+            up.w_ptrs = up_ptrs_ + (size_t) l * NE;
+            up.xq = expert_q8_lat_;
+            up.bounds = eb_.bounds;
+            up.n = NE;
+            up.total_rows = pairs;
+            up.max_rows = pairs;
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.relu2_q8 = eb_.xq_h;
+            up.relu2_cap = g.clamp;
+            mxfp4_i8::run(up, st);
+
+            mxfp4_i8::Product dn = up;
+            dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
+            dn.xq = eb_.xq_h;
+            dn.ids = eb_.dst;
+            dn.relu2_q8 = nullptr;
+            dn.colmajor_w4 = m_.tier()->sparse_down();
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.dst = out + (size_t) r * k * LT;
+            dn.ld_dst = LT;
+            mxfp4_i8::run(dn, st);
+        }
+        if (staging_ && !hold_) {
+            cudaEventRecord(done_[l % banks_], st);
+            if (l + 1 < g.n_moe) {
+                std::string err;
+                if (!issue(l + 1, rows, err)) throw std::runtime_error(err);
+            }
+        }
+        return;
+    }
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();

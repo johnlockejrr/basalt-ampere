@@ -10,6 +10,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
@@ -26,6 +27,7 @@
 namespace basalt::models::mistral5::tp_pf {
 
 namespace bk = basalt::kernels;
+namespace mmq = basalt::prefill::mmq;
 namespace mx = basalt::prefill::mxfp8;
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
@@ -147,7 +149,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const size_t sc_b = align256((size_t) p.w.score_cap * 4);
     const size_t sel_b = align256((size_t) p.w.pass * g.top_k * 4);
     const size_t top_b = align256(std::max<size_t>(idx_topk_scratch_bytes(p.w.pass, g.top_k, m.context()), 256));
-    const size_t xq_tot = std::max(xq_b, sc_b + sel_b + top_b);
+    const size_t xq_tot = std::max({xq_b, sc_b + sel_b + top_b, mmq::q8_bytes(R, LT)});
     const size_t dead_sum = 2 * align256((size_t) sl_cap * E * 4) + 2 * align256((size_t) R * E * 4) +
                             align256((size_t) R * LT * 4) + align256(xq_tot) + align256((size_t) sl_cap * E * 2);
     const int64_t gdp_r = sp ? std::min<int64_t>(R, 256) : R;
@@ -180,6 +182,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.eb.tok = (int32_t*) a((size_t) P * 4);
     p.eb.dst = (int32_t*) a((size_t) P * 4);
     p.eb.xq_h = p.w.proj;
+    p.eb.q8_lat = p.xq; // route scores are dead by the expert products; this is also large enough for Q8 latent rows
     p.xq_lat = a(mx::act_bytes(R, LT));
     p.up_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     p.dn_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));

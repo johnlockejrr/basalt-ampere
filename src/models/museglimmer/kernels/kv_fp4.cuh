@@ -11,6 +11,24 @@
 
 namespace basalt::models::museglimmer {
 
+__device__ __forceinline__ unsigned kv4_decode_pair(uint32_t c0, uint32_t c1, uint32_t s0, uint32_t s1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const __half2 sc = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(s0 | (s1 << 8)), __NV_E4M3));
+    unsigned out;
+    asm("{ .reg .b8 b; .reg .b32 t; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 t, b; mul.rn.f16x2 %0, t, %2; }"
+        : "=r"(out) : "r"(c0 | (c1 << 4)), "r"(*reinterpret_cast<const unsigned*>(&sc)));
+    return out;
+#else
+    const float mag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    const float a = (c0 & 8u) ? -mag[c0 & 7u] : mag[c0 & 7u];
+    const float b = (c1 & 8u) ? -mag[c1 & 7u] : mag[c1 & 7u];
+    const float sa = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)s0, __NV_E4M3)));
+    const float sb = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)s1, __NV_E4M3)));
+    const __half2 h = __floats2half2_rn(a * sa, b * sb);
+    return *reinterpret_cast<const unsigned*>(&h);
+#endif
+}
+
 /// The E4M3 scale byte of a group of 16 whose largest magnitude is `amax`: amax / 6 to nearest, at least the smallest
 /// positive E4M3 (2^-9, so an all-zero group's scale is a valid divisor).
 __device__ __forceinline__ uint32_t kv4_scale_code(float amax) {
@@ -40,8 +58,9 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
-    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -57,6 +76,24 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#else
+    const __half scale = __ushort_as_half(sh);
+    const __half2 scale2 = __halves2half2(scale, scale);
+    const float magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    __half2 pairs[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned byte = (codes >> (8 * i)) & 0xffu;
+        const unsigned lo = byte & 0xfu, hi = byte >> 4;
+        const float a = (lo & 8u) ? -magnitudes[lo & 7u] : magnitudes[lo & 7u];
+        const float b = (hi & 8u) ? -magnitudes[hi & 7u] : magnitudes[hi & 7u];
+        pairs[i] = __hmul2(__halves2half2(__float2half(a), __float2half(b)), scale2);
+    }
+    out = make_uint4(__half_as_ushort(__low2half(pairs[0])) | (unsigned(__half_as_ushort(__high2half(pairs[0]))) << 16),
+                     __half_as_ushort(__low2half(pairs[1])) | (unsigned(__half_as_ushort(__high2half(pairs[1]))) << 16),
+                     __half_as_ushort(__low2half(pairs[2])) | (unsigned(__half_as_ushort(__high2half(pairs[2]))) << 16),
+                     __half_as_ushort(__low2half(pairs[3])) | (unsigned(__half_as_ushort(__high2half(pairs[3]))) << 16));
+#endif
     return out;
 }
 

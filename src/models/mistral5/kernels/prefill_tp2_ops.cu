@@ -2,6 +2,7 @@
 // block-scaled FP8 sliced-AR stream_step_fp8_halves and rms_norm_fp8_halves_kshard).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/e4m3.cuh"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 #include "q8_1_put.cuh"
 
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 
+#if BASALT_CUDA_CC >= 90
 namespace basalt::models::mistral5 {
 namespace {
 
@@ -942,3 +944,228 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 }  // namespace basalt::models::mistral5
 
 #include "models/mistral5/kernels/prefill_tp2_step.cuh"
+#else
+namespace basalt::models::mistral5 {
+
+namespace {
+namespace bk = basalt::kernels;
+
+void check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+}
+
+__device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float bf16_scale_to_f32(uint16_t sb) { return __uint_as_float((uint32_t) sb << 16); }
+__device__ __forceinline__ float q8_to_f32(uint8_t code, float scale) { return (float) static_cast<int8_t>(code) * scale; }
+__device__ __forceinline__ float4 q8x4_to_f32x4(uint32_t p, float s) {
+    return make_float4((float) static_cast<int8_t>(p & 0xFFu) * s,
+                       (float) static_cast<int8_t>((p >> 8) & 0xFFu) * s,
+                       (float) static_cast<int8_t>((p >> 16) & 0xFFu) * s,
+                       (float) static_cast<int8_t>(p >> 24) * s);
+}
+
+__device__ __forceinline__ float idx_warp_max(float x) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, d));
+    return x;
+}
+__device__ __forceinline__ float idx_pow2_scale(float amax) {
+    const float s = amax / 448.0f;
+    if (s == 0.0f) return 0.0f;
+    const uint32_t b = __float_as_uint(s);
+    return __uint_as_float((b + 0x7FFFFFu) & 0x7F800000u);
+}
+
+__device__ __forceinline__ float block_sum_ampere(float x) {
+    __shared__ float sums[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffffu, x, d);
+    if (lane == 0) sums[warp] = x;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < 8; ++i) s += sums[i];
+        sums[0] = s;
+    }
+    __syncthreads();
+    return sums[0];
+}
+
+__global__ void rms_norm_fp8_halves_ampere(const uint8_t* __restrict__ lo_codes,
+                                           const uint8_t* __restrict__ lo_scales,
+                                           const uint8_t* __restrict__ hi_codes,
+                                           const uint8_t* __restrict__ hi_scales,
+                                           const float* __restrict__ norm, int width, int rank, float eps,
+                                           uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int tid = threadIdx.x;
+    const int64_t r = blockIdx.x;
+    const int half = width >> 1, nv = width >> 2, nvh = half >> 2, hs = half >> 5;
+    const uint32_t* lc = reinterpret_cast<const uint32_t*>(lo_codes + (size_t) r * half);
+    const uint16_t* ls = reinterpret_cast<const uint16_t*>(lo_scales) + (size_t) r * hs;
+    const uint32_t* hc = reinterpret_cast<const uint32_t*>(hi_codes + (size_t) r * half);
+    const uint16_t* hs_p = reinterpret_cast<const uint16_t*>(hi_scales) + (size_t) r * hs;
+    const float4* nm4 = reinterpret_cast<const float4*>(norm);
+    uint2* dst2 = reinterpret_cast<uint2*>(out_bf16 + (size_t) r * half);
+    float ss = 0.f;
+    float4 saved = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int v = tid; v < nv; v += 256) {
+        const float4 x = v < nvh ? q8x4_to_f32x4(lc[v], bf16_scale_to_f32(ls[v >> 3]))
+                                 : q8x4_to_f32x4(hc[v - nvh], bf16_scale_to_f32(hs_p[(v - nvh) >> 3]));
+        if (v == tid) saved = x;
+        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+    }
+    const float inv = rsqrtf(block_sum_ampere(ss) / (float) width + eps);
+    const int my0 = rank * nvh, my1 = my0 + nvh;
+    for (int v = tid; v < nv; v += 256) {
+        if (v < my0 || v >= my1) continue;
+        const float4 x = v == tid ? saved
+                                  : (v < nvh ? q8x4_to_f32x4(lc[v], bf16_scale_to_f32(ls[v >> 3]))
+                                             : q8x4_to_f32x4(hc[v - nvh], bf16_scale_to_f32(hs_p[(v - nvh) >> 3])));
+        const float4 g = nm4[v];
+        const float4 y = make_float4(x.x * inv * g.x, x.y * inv * g.y, x.z * inv * g.z, x.w * inv * g.w);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(y.x, y.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(y.z, y.w);
+        dst2[v - my0] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    }
+}
+
+__global__ void idx_prepare_pack_ampere(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+                                        const float* __restrict__ kn, const float* __restrict__ kb, float eps,
+                                        int heads, float head_scale, uint8_t* __restrict__ packed) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    uint8_t* dst = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    if (w == 0) {
+        const float* x = kw + (size_t) r * ld_kw;
+        float v[4], s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { v[i] = x[lane + 32 * i]; s += v[i]; }
+        float sum = s;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+        const float mu = sum / (float) kIdxDim;
+        float var = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) var += (v[i] - mu) * (v[i] - mu);
+#pragma unroll
+        for (int d = 16; d; d >>= 1) var += __shfl_xor_sync(0xffffffffu, var, d);
+        const float inv = 1.0f / sqrtf(var / (float) kIdxDim + eps);
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = (v[i] - mu) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
+            a = fmaxf(a, fabsf(v[i]));
+        }
+        const float sc = idx_pow2_scale(idx_warp_max(a));
+        const float qinv = sc == 0.0f ? 0.0f : 1.0f / sc;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            dst[lane + 32 * i] = (uint8_t) __nv_cvt_float_to_fp8(v[i] * qinv, __NV_SATFINITE, __NV_E4M3);
+        if (lane == 0) *reinterpret_cast<float*>(dst + kIdxDim) = sc;
+        if (lane < 3) reinterpret_cast<uint32_t*>(dst + 132)[lane] = 0u;
+        if (lane >= heads && lane < 4) reinterpret_cast<float*>(dst + 144)[lane] = 0.0f;
+        for (int uh = heads; uh < 4; ++uh)
+            reinterpret_cast<uint32_t*>(dst + 160 + (size_t) uh * kIdxDim)[lane] = 0u;
+        return;
+    }
+    const int h = w - 1;
+    if (h >= heads) return;
+    const float* x = q + ((size_t) r * heads + h) * kIdxDim;
+    float v[4], a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { v[i] = x[lane + 32 * i]; a = fmaxf(a, fabsf(v[i])); }
+    const float sc = idx_pow2_scale(idx_warp_max(a));
+    const float inv = sc == 0.0f ? 0.0f : 1.0f / sc;
+    uint8_t* qd = dst + 160 + (size_t) h * kIdxDim;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        qd[lane + 32 * i] = (uint8_t) __nv_cvt_float_to_fp8(v[i] * inv, __NV_SATFINITE, __NV_E4M3);
+    if (lane == 0) reinterpret_cast<float*>(dst + 144)[h] = kw[(size_t) r * ld_kw + kIdxDim + h] * sc * head_scale;
+}
+
+__global__ void idx_prepare_unpack_ampere(const uint8_t* __restrict__ packed, const int32_t* __restrict__ pos,
+                                          int heads, uint8_t* __restrict__ idx, int64_t cs,
+                                          float* __restrict__ qf, float* __restrict__ qw) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* src = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    if (w == 0) {
+        uint8_t* row = idx + (size_t) pos[r] * cs;
+        reinterpret_cast<uint32_t*>(row)[lane] = reinterpret_cast<const uint32_t*>(src)[lane];
+        if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = *reinterpret_cast<const float*>(src + kIdxDim);
+        return;
+    }
+    const int h = w - 1;
+    if (h >= heads) return;
+    const uint8_t* qs = src + 160 + (size_t) h * kIdxDim;
+    float* o = qf + ((size_t) r * heads + h) * kIdxDim;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[lane + 32 * i] = bk::e4m3_f32(qs[lane + 32 * i]);
+    if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + 144)[h];
+}
+}  // namespace
+
+void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                         int rows, const GdpShape& s, float* out, void* stream) {
+    gdp_scan_prompt(conv, s.conv_cols(), ab, ld_ab, state, state_out, rows, s, out, stream);
+}
+
+void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8_t* lo_scales,
+                            const uint8_t* hi_codes, const uint8_t* hi_scales, const float* write,
+                            const float* retain, float max_forget, const StreamRead* reads, int n_reads,
+                            float eps, int rows, int width, void* stream) {
+    PfStreamRead pf[2]{};
+    for (int i = 0; i < n_reads; ++i) static_cast<StreamRead&>(pf[i]) = reads[i];
+    stream_step_fp8_halves_pf(streams, lo_codes, lo_scales, hi_codes, hi_scales, write, retain, max_forget,
+                              pf, n_reads, eps, rows, width, stream);
+}
+
+void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
+                                const uint8_t* hi_scales, const float* norm, int rows, int width, int rank, float eps,
+                                uint16_t* out_bf16, void* stream) {
+    if (rows <= 0) return;
+    if (width <= 0 || width % 64 != 0 || rank < 0 || rank > 1 || !lo_codes || !lo_scales || !hi_codes || !hi_scales ||
+        !norm || !out_bf16)
+        throw std::runtime_error("mistral5 rms_norm_fp8_halves_kshard: invalid arguments");
+    bk::launch_pdl(rms_norm_fp8_halves_ampere, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, lo_codes,
+                   lo_scales, hi_codes, hi_scales, norm, width, rank, eps, out_bf16);
+    check("rms_norm_fp8_halves_kshard");
+}
+
+void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                      float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream) {
+    if (rows <= 0) return;
+    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_pack: heads must be 0..4");
+    bk::launch_pdl(idx_prepare_pack_ampere, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw,
+                   ld_kw, k_norm, k_bias, eps, heads, head_scale, packed);
+    check("idx_prepare_pack");
+}
+
+void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
+                        float* qf, float* qw, void* stream) {
+    if (rows <= 0) return;
+    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_unpack: heads must be 0..4");
+    const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
+    bk::launch_pdl(idx_prepare_unpack_ampere, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed,
+                   pos, heads, c.idx, cs, qf, qw);
+    check("idx_prepare_unpack");
+}
+
+void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, const float* state, int rows,
+                               const GdpShape& s, float* out, float* in_copy, float* ab, int64_t ld_ab,
+                               const float* a_log, const float* dt_bias, void* stream) {
+    gdp_conv_prep(proj, ld, w, state, rows, s, out, in_copy, ab, ld_ab, a_log, dt_bias, stream);
+    gdp_gram(out, s.conv_cols(), ab, ld_ab, rows, s, stream);
+}
+
+void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows,
+                         const GdpShape& s, void* act, void* stream) {
+    gdp_gate_norm(x, gate, ld, w, eps, rows, s, nullptr, act, GdpCodes::MXFP8, stream);
+}
+
+}  // namespace basalt::models::mistral5
+#include "models/mistral5/kernels/prefill_tp2_step.cuh"
+#endif  // BASALT_CUDA_CC >= 90

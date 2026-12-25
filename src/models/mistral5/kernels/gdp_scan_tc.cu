@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 
+#if BASALT_CUDA_CC >= 90
 namespace basalt::models::mistral5 {
 namespace {
 
@@ -694,3 +695,13 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
 }
 
 }  // namespace basalt::models::mistral5
+#else
+namespace basalt::models::mistral5 {
+
+void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                     int rows, const GdpShape& s, float* out, void* stream, void*, size_t) {
+    gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
+}
+
+}  // namespace basalt::models::mistral5
+#endif  // BASALT_CUDA_CC >= 90

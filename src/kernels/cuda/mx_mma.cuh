@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include "basalt/kernels/e4m3.cuh"
+
 namespace basalt::kernels::mxmma {
 
 /// MXFP8's UE8M0 block scale: 2^(u - 127), 0xFF (NaN) as 0, 0 as 2^-127.
@@ -51,7 +53,7 @@ __device__ __forceinline__ uint32_t s8x2_bf16x2(uint32_t w) {
 
 /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.
 __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+    const __half2 h = e4m3x2_f16x2(w);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -67,6 +69,16 @@ __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
+
+/// Widen E4M3 exactly and accumulate both halves in f32. The native FP8 product drops low accumulator bits.
+__device__ __forceinline__ void mma_e4m3_f32(float (&c)[4], const uint32_t* a, uint32_t b0, uint32_t b1) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t lo = a[2 * k], hi = a[2 * k + 1], b = k ? b1 : b0;
+        const uint32_t h[4] = {e4m3x2_half2(lo), e4m3x2_half2(hi), e4m3x2_half2(lo >> 16), e4m3x2_half2(hi >> 16)};
+        mma_f16_k16(c, h, e4m3x2_half2(b), e4m3x2_half2(b >> 16), c);
+    }
 }
 #endif
 

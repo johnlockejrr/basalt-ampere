@@ -13,7 +13,6 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
-#include "gdn_gates.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -117,6 +116,37 @@ struct RecSmem<NJ, M, true> : RecSmemCore<M> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
+// alpha and beta of `head` for token t: gdn_ab_multi_unrolled_kernel's two sums, one warp, side by side over one read
+// of the token's activations. The paired path reads weights directly and limits unrolling to bound register use.
+template<int NJ, bool Direct = false, class Weights>
+__device__ __forceinline__ void ab_pair(const DecRecArgs& a, const Weights& weights, int t, int lane, float dt,
+                                        float sa, float& alpha, float& beta) {
+    const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
+    float u = 0.0f, v = 0.0f;
+#pragma unroll (Direct ? 4 : NJ)
+    for (int q = 0; q < NJ; ++q) {
+        const int j = lane + 32 * q;
+        const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
+        const uint4 w = weights[0][j], z = weights[1][j];
+        u = fmaf(__uint_as_float(w.x << 16), xa.x, u); u = fmaf(__uint_as_float(w.x & 0xffff0000u), xa.y, u);
+        u = fmaf(__uint_as_float(w.y << 16), xa.z, u); u = fmaf(__uint_as_float(w.y & 0xffff0000u), xa.w, u);
+        u = fmaf(__uint_as_float(w.z << 16), xb.x, u); u = fmaf(__uint_as_float(w.z & 0xffff0000u), xb.y, u);
+        u = fmaf(__uint_as_float(w.w << 16), xb.z, u); u = fmaf(__uint_as_float(w.w & 0xffff0000u), xb.w, u);
+        v = fmaf(__uint_as_float(z.x << 16), xa.x, v); v = fmaf(__uint_as_float(z.x & 0xffff0000u), xa.y, v);
+        v = fmaf(__uint_as_float(z.y << 16), xa.z, v); v = fmaf(__uint_as_float(z.y & 0xffff0000u), xa.w, v);
+        v = fmaf(__uint_as_float(z.z << 16), xb.x, v); v = fmaf(__uint_as_float(z.z & 0xffff0000u), xb.y, v);
+        v = fmaf(__uint_as_float(z.w << 16), xb.z, v); v = fmaf(__uint_as_float(z.w & 0xffff0000u), xb.w, v);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        u += __shfl_xor_sync(0xffffffffu, u, o);
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    beta = 1.0f / (1.0f + __expf(-v));
+    const float g = u + dt;
+    const float sp = g > 20.0f ? g : log1pf(__expf(g));
+    alpha = sp * sa;
+}
+
 // The launch's value head `head` under the head map (gdn_window.hpp): gh the layer's value head, qh its key head, lq
 // the card's key head, nkl / nvl the card's key and value heads, cl the card's qkv channels.
 struct HeadMap {
@@ -172,7 +202,7 @@ __device__ __forceinline__ void rec_sync() {
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
@@ -508,6 +538,12 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_tree32_split_kernel(const DecRecArgs a, int T) {
+    extern __shared__ __align__(16) unsigned char dyn_smem[];
+    auto& sm = *reinterpret_cast<RecSmem<NJ, 32, true>*>(dyn_smem);
+    rec_block<32, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
@@ -547,6 +583,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif  // !DM_REC_NO_CLUSTERS
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
@@ -783,7 +820,7 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
 }
 
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
-template<int NJ, bool Add>
+template<int NJ>
 __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_tok, float* gates) {
     __shared__ uint4 wab[2][32 * NJ];
     const int gh = blockIdx.x, lane = threadIdx.x % 32, t = blockIdx.y * 4 + threadIdx.x / 32;
@@ -796,10 +833,9 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     __syncthreads();
     if (t >= n_tok) return;
     float al, be;
-    ab_pair<NJ, false, Add>(a, wab, t, lane, dt, sa, al, be, gh);
+    ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
@@ -848,11 +884,13 @@ static void by_width(int n_embd, int max_t, L launch) {
 static void check_gdn(cudaError_t status, const char* op) {
     if (status != cudaSuccess) { basalt::log::error("basalt", "%s: %s", op, cudaGetErrorString(status)); std::exit(1); }
 }
+#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
-template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#endif
+template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 
 // Pair 48 heads into one wave on 48..95 SMs, except when collecting per-block timestamps.
 static bool pair_heads() {
@@ -866,6 +904,7 @@ static bool pair_heads() {
     return sms >= 48 && sms < 96;
 }
 
+#if !DM_REC_NO_CLUSTERS
 template<int NJ>
 static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
     constexpr size_t smem = sizeof(RecSmem<NJ, 32>);
@@ -878,8 +917,10 @@ static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block,
     }
     launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
 }
+#endif
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
+#if !DM_REC_NO_CLUSTERS
     if (n_tok < 1 || n_tok > kRecBlockRows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
@@ -898,10 +939,17 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
     check_gdn(cudaGetLastError(), "dec_gdn_rec");
+#else
+    // The split recurrence uses one block per head and needs no thread-block clusters. It writes the raw output to a.o;
+    // the separate norm launch then applies z and the gated RMS norm, preserving the fused path's output contract.
+    dec_gdn_rec_split(a, n_tok, stream);
+    dec_gdn_rec_norm(a, n_tok, stream);
+#endif
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst, size_t off_c, size_t off_hv) {
+#if !DM_REC_NO_CLUSTERS
     if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
         a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
@@ -911,6 +959,11 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
+#else
+    (void) a; (void) rows; (void) state_off; (void) n_rows; (void) max_n; (void) stream; (void) dst; (void) off_c; (void) off_hv;
+    basalt::log::error("basalt", "dec_gdn_rec_seg requires sm_90+ thread-block clusters");
+    std::exit(1);
+#endif
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
@@ -920,20 +973,31 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
     const cudaStream_t s = (cudaStream_t) stream;
-    const auto launch = [&](auto plain, auto added) {
-        launch_pdl(a.ab_add != nullptr ? added : plain, grid, dim3(128), 0, s, a, n_tok, gates);
-    };
-    if (a.n_embd == 5120) launch(gates_kernel<20, false>, gates_kernel<20, true>);
-    else if (a.n_embd == 2048) launch(gates_kernel<8, false>, gates_kernel<8, true>);
-    else launch(gates_kernel<10, false>, gates_kernel<10, true>);
+    if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, grid, dim3(128), 0, s, a, n_tok, gates);
+    else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
+    else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
-    if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
-        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+    // The refusal names the argument that failed (this is the path the 4-slot verify batch tripped: max_n > kSegMaxT).
+    const char* bad = n_rows < 1                                   ? "n_rows < 1"
+                    : max_n < 1                                    ? "max_n < 1"
+                    : max_n > kSegMaxT                             ? "max_n above kSegMaxT"
+                    : n_tok < 1                                    ? "n_tok < 1"
+                    : n_tok > kDecBatchRows                        ? "n_tok above kDecBatchRows"
+                    : !rows                                        ? "no segment rows"
+                    : !a.o                                         ? "no raw output buffer (a.o)"
+                    : !gates                                       ? "no gates buffer"
+                    : !dec_gdn_rec_supported(a.n_embd)             ? "n_embd has no GDN recurrence"
+                    : a.h_k <= 0                                   ? "h_k <= 0"
+                    : a.h_v % a.h_k != 0                           ? "h_v is not a multiple of h_k"
+                    : a.nk != 0                                    ? "nk is not zero"
+                                                                   : nullptr;
+    if (bad != nullptr) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s (n_rows %d, max_n %d, kSegMaxT %d, n_tok %d, kDecBatchRows %d, n_embd %d, h_k %d, h_v %d, nk %d)",
+                           bad, n_rows, max_n, kSegMaxT, n_tok, kDecBatchRows, a.n_embd, a.h_k, a.h_v, a.nk);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -952,14 +1016,34 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kSegMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
-        mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    // The refusal names the argument that failed: a bare "invalid arguments" cost a full rebuild cycle to place.
+    const char* bad = n_tok < 1                                       ? "n_tok < 1"
+                    : (n_tok > kSegMaxT && !wide_dense)               ? "n_tok above kSegMaxT and not the wide 5120 path"
+                    : !dec_gdn_rec_supported(a.n_embd)                ? "n_embd has no GDN recurrence"
+                    : a.h_k <= 0                                      ? "h_k <= 0"
+                    : a.h_v % a.h_k != 0                              ? "h_v is not a multiple of h_k"
+                    : !a.o                                            ? "no raw output buffer (a.o)"
+                    : mapped_heads(a) < 1                             ? "no mapped heads"
+                                                                      : nullptr;
+    if (bad != nullptr) {
+        basalt::log::error("basalt", "dec_gdn_rec_split: %s (n_tok %d, kSegMaxT %d, n_embd %d, h_k %d, h_v %d, o %p)",
+                           bad, n_tok, kSegMaxT, a.n_embd, a.h_k, a.h_v, (void*) a.o);
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    if (n_tok > 16 && a.n_embd == 5120) {
+        constexpr size_t smem = sizeof(RecSmem<20, 32, true>);
+        static bool attr_set = false;
+        if (!attr_set) {
+            cudaFuncSetAttribute(rec_tree32_split_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            attr_set = true;
+        }
+        launch_pdl(rec_tree32_split_kernel<20>, grid, block, smem, s, a, n_tok);
+    } else {
+        by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    }
     check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }
 
